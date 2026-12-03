@@ -1,0 +1,41 @@
+testing/
+Reference/
+ref/
+temp/
+
+# Logs
+*.log
+test.log
+test_logs/
+
+# Temporary files
+*.temp
+*.temp
+*.ps1
+*.exe
+Temp.*
+Test.*
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Reference / Temporary Directories
+json/
+ref/
+scripts/
