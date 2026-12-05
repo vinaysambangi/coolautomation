@@ -1,5 +1,3 @@
-"""Load and save device state, and translate settings supplied by the UI."""
-
 import copy  # Makes independent copies so callers do not accidentally share mutable data.
 import json  # Converts between Python dictionaries and JSON text.
 import os  # Checks files and resolves the folder where the JSON lives.

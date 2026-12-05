@@ -1,13 +1,10 @@
-"""Validate control targets and build CoolMaster command text without doing I/O."""
-
-import re  # Validates line and unit identifiers using regular expressions.
+import re
 
 
 class ControlError(ValueError):
     """Raised when a requested control action is invalid or unavailable."""
 
 
-# UI mode name -> value displayed by the device in ls+ replies.
 MODE_CHOICES = {
     "cool": "Cool",
     "heat": "Heat",
@@ -16,7 +13,6 @@ MODE_CHOICES = {
     "auto": "Auto",
 }
 
-# UI fan name -> (CoolMaster command letter, value displayed by ls+).
 FAN_CHOICES = {
     "very_low": ("v", "VLow"),
     "low": ("l", "Low"),
@@ -26,9 +22,8 @@ FAN_CHOICES = {
     "auto": ("a", "Auto"),
 }
 
-SWING_STOP = "x"  # Protocol value used to stop louver movement.
+SWING_STOP = "x"
 
-# UI swing choice -> CoolMaster command letter.
 SWING_CHOICES = {
     "horizontal": "h",
     "vertical": "v",
@@ -55,78 +50,42 @@ LOCK_CHOICES = {
 
 
 class Target:
-    """Represent one discovered indoor unit as a validated target."""
 
     def __init__(self, kind, name=""):
-        """Create a target from an already classified kind and name."""
-        self.kind = kind  # Valid targets have kind "unit".
-        self.name = name  # Unit ID, for example "L1.101".
+        self.kind = kind 
+        self.name = name
 
     @classmethod
     def parse(cls, text):
-        """Validate UI text and return its Target object.
-
-        Args:
-            text: One unit ID, such as "L1.101".
-
-        Returns:
-            Target instance describing the selected unit.
-
-        Raises:
-            ControlError: If text does not match a supported target format.
-        """
-        text = str(text).strip().upper()  # Normalize whitespace and letter case.
-        if re.fullmatch(r"L\d\.\w+", text):  # Unit IDs add a dot and unit identifier.
-            return cls("unit", text)  # Store the selected unit ID.
-        raise ControlError(  # Reject all-unit and line-wide targets.
-            f"'{text}' is not a unit ID like L1.101"
-        )
+        text = str(text).strip().upper()
+        if re.fullmatch(r"L\d\.\w+", text):
+            return cls("unit", text)
+        raise ControlError(f"'{text}' is not a unit ID like L1.101")
 
     def word(self):
-        """Return the target text used inside a CoolMaster command."""
-        return self.name  # Commands always address one unit.
+        return self.name
 
     def label(self):
-        """Return readable target text for messages and errors."""
         return self.name  # The target is always one unit ID.
 
 
 def build(verb, target, argument=""):
-    """Join a command verb, target, and optional argument.
-
-    Returns:
-        Command string with empty parts omitted.
-    """
-    return " ".join(  # The device expects command components separated by spaces.
-        part for part in (verb, target.word(), argument) if part
-    )
-
+    return " ".join(part for part in (verb, target.word(), argument) if part) # "on L1.101"
 
 def power_command(on, target):
-    """Build the on/off command for a target."""
-    return build("on" if on else "off", target)  # Address the selected unit only.
-
+    return build("on" if on else "off", target)
 
 def mode_command(choice, target):
-    """Build a heating/cooling mode command."""
-    return build(choice, target)  # Mode name itself is the command verb.
-
+    return build(choice, target)
 
 def fan_command(letter, target):
-    """Build a fan-speed command using its protocol letter."""
-    return build("fspeed", target, letter)  # Include fan-speed command and letter.
-
+    return build("fspeed", target, letter)
 
 def temp_command(argument, target):
-    """Build a temperature command with a step or absolute value."""
-    return build("temp", target, argument)  # Argument may be +1, -1, or a temperature.
-
+    return build("temp", target, argument)
 
 def swing_command(letter, target):
-    """Build a swing command using its protocol letter."""
-    return build("swing", target, letter)  # Append requested louver mode/position.
-
+    return build("swing", target, letter)
 
 def lock_command(text, target):
-    """Build a lock command using raw protocol option text."""
-    return build("lock", target, text)  # Append lock or unlock flags.
+    return build("lock", target, text)
