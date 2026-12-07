@@ -13,15 +13,16 @@
 #               -> control functions: they only ADD a request to the list.
 #                  When the CoolMaster answers OK, hdlRes() updates the JSON.
 # ======================================================================
-from os.path import exists
-from os import path, remove, makedirs, replace
+import re
 import socket
 import threading
 import time
-import re
-from json import loads, dumps, JSONDecodeError
 from datetime import datetime as dt
+from json import JSONDecodeError, dumps, loads
+from os import makedirs, path, remove, replace
+from os.path import exists
 from typing import ClassVar
+
 
 # Declaration Layer
 class Drv:
@@ -46,17 +47,17 @@ class Drv:
     state = "stopped"  # stopped / connecting / connected / disconnected
     onSt = None  # optional: the UI can set a function(state_text)
     # Requests and polling
-    rqstArr = []  # the request list, first in first out
+    rqstArr: ClassVar[list] = []  # the request list, first in first out
     pollLeft = 0  # poll requests still waiting in the list
     nxtPol = 0.0  # time of the next poll
     lastTxt = ""  # last text saved in config.json
-    unk = []  # units found on the device but not in the JSON (already reported)
+    unk: ClassVar[list] = []  # units found on the device but not in the JSON (already reported)
     appliedScale = None  # temperature scale last accepted by the connected device
 
 
 class Dev:
     # Settings that come from the UI (not saved in config.json)
-    ui = {
+    ui: ClassVar[dict] = {
         "ip": "",                 # Required CoolMaster IP address entered in the UI
         "temperature_unit": 0,    # 0 = Celsius, 1 = Fahrenheit
     }
@@ -131,9 +132,8 @@ class dbg:  # USAGE: dbg.log('msg') | dbg.err('msg')
     def _log(m, typ):
         txt = f"{dbg.gtDate()}-[{typ}]: {m}"
         print(txt)
-        with Drv.lgl:
-            with open(Drv.fPth, "a") as f:
-                f.write(txt + "\n")
+        with Drv.lgl, open(Drv.fPth, "a") as f:
+            f.write(txt + "\n")
 
     @staticmethod
     def err(m):
@@ -448,10 +448,7 @@ def setSt(txt):  # Function to change the connection state
     Drv.state = txt
     dbg.log(f"Connection state: {txt}")
     if Drv.onSt is not None:
-        try:
-            Drv.onSt(txt)
-        except Exception as e:
-            dbg.err(f"onSt callback failed: {e}")
+        Drv.onSt(txt)
 
 def opnConn():  # Function to open the TCP connection. Returns True if connected
     setSt("connecting")
@@ -489,27 +486,36 @@ def dsc():  # Function to disconnect and wait before the next connection attempt
     Drv.stp.wait(RCN_SEC)  # returns early if the driver is stopped
 
 def wrtRaw(data):  # Function to write bytes to the device
-    Drv.sock.settimeout(5)
-    Drv.sock.sendall(data)
+    sock = Drv.sock
+    if sock is None:
+        raise OSError("TCP connection is closed")
+    sock.settimeout(5)
+    sock.sendall(data)
 
 def rdRaw(tmo):  # Function to read what arrives within tmo seconds. Returns (sts, text)
+    sock = Drv.sock
+    if sock is None:
+        return 3, ""
     try:
-        Drv.sock.settimeout(tmo)
-        ch = Drv.sock.recv(4096)
+        sock.settimeout(tmo)
+        ch = sock.recv(4096)
     except socket.timeout:
         return 2, ""
-    except Exception:
+    except OSError:
         return 3, ""
     if not ch:
         return 3, ""  # the device closed the connection
     return 0, ch.decode("ascii", errors="replace")
 
 def clrIn():  # Function to throw away old bytes (a late reply, the '>' prompt) before a new command
+    sock = Drv.sock
+    if sock is None:
+        raise OSError("TCP connection is closed")
     Drv.buf = ""
-    Drv.sock.settimeout(0.0)
+    sock.settimeout(0.0)
     while True:
         try:
-            ch = Drv.sock.recv(4096)
+            ch = sock.recv(4096)
         except BlockingIOError:
             return  # nothing left to read
         if not ch:
@@ -542,7 +548,7 @@ def sndCmd(cmd):  # Function to send ONE command and wait for the reply. Returns
     try:
         clrIn()
         wrtRaw((cmd + "\r\n").encode("ascii"))
-    except Exception as e:
+    except OSError as e:
         dbg.err(f"Send failed: {e}")
         clsConn()
         return 3, []
