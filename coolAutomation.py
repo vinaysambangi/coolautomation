@@ -4,7 +4,7 @@
 # FLOW IN SHORT
 #   init()      -> loads config.json and the UI settings
 #   startDrv()  -> starts ONE background thread (runLoop) that
-#                   1. connects to the CoolMaster (TCP or RS232), retries every 5 s
+#                   1. connects to the CoolMaster over TCP, retries every 5 s
 #                   2. every few seconds adds the polling commands to the request list (rqstArr)
 #                   3. takes the FIRST request from the list, sends it, waits up to 8 s for the
 #                      reply and hands the reply to hdlRes() which updates the JSON
@@ -21,12 +21,7 @@ import time
 import re
 from json import loads, dumps, JSONDecodeError
 from datetime import datetime as dt
-
-try:
-    import serial  # pyserial, only needed for RS232
-except ImportError:
-    serial = None
-
+from typing import ClassVar
 
 # Declaration Layer
 class Drv:
@@ -46,9 +41,7 @@ class Drv:
     thr = None  # the background thread
     # Connection
     sock = None  # TCP socket
-    ser = None  # serial port
     conn = False  # True while connected
-    cMode = ""  # "TCP" or "RS232" of the current connection
     buf = ""  # text received but not processed yet
     state = "stopped"  # stopped / connecting / connected / disconnected
     onSt = None  # optional: the UI can set a function(state_text)
@@ -58,21 +51,19 @@ class Drv:
     nxtPol = 0.0  # time of the next poll
     lastTxt = ""  # last text saved in config.json
     unk = []  # units found on the device but not in the JSON (already reported)
+    appliedScale = None  # temperature scale last accepted by the connected device
 
 
 class Dev:
     # Settings that come from the UI (not saved in config.json)
     ui = {
-        "communication_type": 1,  # 0 = RS232, 1 = TCP
+        "ip": "",                 # Required CoolMaster IP address entered in the UI
         "temperature_unit": 0,    # 0 = Celsius, 1 = Fahrenheit
-        "polling_interval": 0,    # 0 = 10 s, 1 = 20 s, 2 = 40 s, 3 = 60 s, 4 = 1 minute
-        "serial_port": "",
-        "serial_baud": 9600,
     }
 
 
 # Global State
-jDat = {}  # the JSON: ip, temp_scale, Globalpower, lines, line, units
+jDat = {}  # the JSON: temp_scale, Globalpower, lines, line, units
 devDta = {}  # data collected by Get Devices (only copied to jDat when everything worked)
 
 # Settings
@@ -82,7 +73,7 @@ RCN_SEC = 5.0  # seconds between connection attempts
 SND_GAP = 0.1  # pause between two commands (100 ms)
 STL_SEC = 2.0  # after a control command wait this long before polling again
 RCN_ON_TMO = True  # True: no reply in 8 s -> reconnect.  False: ignore it, take the next request
-POLL = {0: 10, 1: 20, 2: 40, 3: 60, 4: 60}  # UI polling choice -> seconds
+POLL_SEC = 10.0  # fixed polling interval; no polling choice is requested from the UI
 
 # Brand rules (edit these lists if a brand behaves differently)
 FAN_SPD = ["VLow", "Low", "Med", "High", "Top", "Auto"]
@@ -95,10 +86,10 @@ FANS = {  # choice -> [letter sent, what ls+ prints]
     "very_low": ["v", "VLow"], "low": ["l", "Low"], "medium": ["m", "Med"],
     "high": ["h", "High"], "top": ["t", "Top"], "auto": ["a", "Auto"],
 }
-SWG_STOP = "x" 
+
 SWINGS = {  # 7 choices -> letter sent
     "horizontal": "h", "vertical": "v", "auto": "a",
-    "30": "3", "45": "4", "60": "6", "stop": SWG_STOP,
+    "30": "3", "45": "4", "60": "6", "stop": "x",
 }
 LOCKS = {  # 10 choices -> [text sent, lock option the brand must support]
     "full_lock": ["+", "full"], "full_unlock": ["-", "full"],
@@ -234,9 +225,9 @@ def ldJson():  # Function to load config.json
         except (JSONDecodeError, OSError) as e:
             dbg.err(f"Cannot read config.json: {e}")
             ld = {}
-    for k in Dev.ui:  # UI settings are never kept in the file
+    for k in Dev.ui:  # UI settings
         ld.pop(k, None)
-    jDat = {"ip": "", "temp_scale": "C", "Globalpower": "OFF", "lines": {}, "line": {}, "units": {}}
+    jDat = {"temp_scale": "C", "Globalpower": "OFF", "lines": {}, "line": {}, "units": {}}
     jDat.update(ld)
     Drv.lastTxt = dumps(jDat, indent=2) if exists(Drv.cPth) else ""
 
@@ -391,43 +382,59 @@ def updLock(uid, raw):  # Function to store the lock text of one unit
 ############## UI Settings Layer ####################
 #####################################################
 
-def pollSec(ch):  # Function to turn the UI polling choice into seconds. Raises an error if invalid
-    if isinstance(ch, str) and ch.strip().lower() in ("1 min", "1min", "1 minute", "60 sec", "60sec", "60 seconds"):
-        return 60
-    return POLL[int(ch)]
-
-def getMode():  # Function to get the communication mode: RS232 or TCP
-    return "RS232" if int(Dev.ui["communication_type"]) == 0 else "TCP"
-
 def getScale():  # Function to get the temperature scale: C or F
     return "F" if int(Dev.ui["temperature_unit"]) == 1 else "C"
 
+def getDeviceIp():  # Function to get the required device IP address from the UI
+    return Dev.ui["ip"].strip()
+
 def getPoll():  # Function to get the polling interval in seconds
-    return pollSec(Dev.ui["polling_interval"])
+    return POLL_SEC
 
 def cnfChn(cfg):  # Configuration change handler. cfg = dictionary of UI settings. Returns True if applied
     if not isinstance(cfg, dict):
         dbg.err("Config change: settings must be a dictionary")
         return False
+    unknown = set(cfg) - set(Dev.ui)
+    if unknown:
+        dbg.err(f"Config change: unsupported setting(s): {', '.join(sorted(unknown))}")
+        return False
     new = Dev.ui.copy()
     new.update(cfg)
     try:
-        new["communication_type"] = int(new["communication_type"])
+        if not isinstance(new["ip"], str):
+            raise ValueError("ip must be a text address")
+        new["ip"] = new["ip"].strip()
+        if new["ip"] == "":
+            raise ValueError("ip is required; enter the CoolMaster IP address")
+        if any(ch.isspace() for ch in new["ip"]):
+            raise ValueError("ip must not contain spaces")
         new["temperature_unit"] = int(new["temperature_unit"])
-        new["serial_baud"] = int(new["serial_baud"])
         if new["temperature_unit"] not in (0, 1):
             raise ValueError("temperature_unit must be 0 (Celsius) or 1 (Fahrenheit)")
-        if new["serial_baud"] <= 0:
-            raise ValueError("serial_baud must be greater than zero")
-        pollSec(new["polling_interval"])
     except (ValueError, TypeError, KeyError) as e:
         dbg.err(f"Config change: invalid setting: {e}")
         return False
-    Dev.ui = new
+    pending = []
     with Drv.lck:
+        old_ip = getDeviceIp()
+        Dev.ui = new
+        ip_changed = old_ip != getDeviceIp()
+        if ip_changed:
+            pending = list(Drv.rqstArr)
+            Drv.rqstArr.clear()
+            Drv.pollLeft = 0
+            Drv.nxtPol = 0.0
         jDat["temp_scale"] = getScale()
         svJson()
-    dbg.log(f"Config change: {getMode()}, {getScale()}, poll every {getPoll()} s")
+    if ip_changed:
+        clsConn()
+        setSt("disconnected")
+        for rqst in pending:
+            rqst["sts"] = 3
+            rqst["rpl"] = []
+            rqst["evt"].set()
+    dbg.log(f"Config change: TCP, {getScale()}, poll every {getPoll()} s")
     return True
 
 
@@ -446,31 +453,22 @@ def setSt(txt):  # Function to change the connection state
         except Exception as e:
             dbg.err(f"onSt callback failed: {e}")
 
-def opnConn():  # Function to open the connection (TCP or RS232). Returns True if connected
-    mode = getMode()
+def opnConn():  # Function to open the TCP connection. Returns True if connected
     setSt("connecting")
     try:
-        if mode == "RS232":
-            prt = str(Dev.ui["serial_port"]).strip()
-            if prt == "":
-                raise Exception("No serial port set (serial_port)")
-            if serial is None:
-                raise Exception("pyserial is not installed (pip install pyserial)")
-            Drv.ser = serial.Serial(port=prt, baudrate=int(Dev.ui["serial_baud"]), timeout=1)
-        else:
-            ip = jDat.get("ip", "")
-            if ip == "":
-                raise Exception("No device IP set ('ip' in config.json)")
-            Drv.sock = socket.create_connection((ip, int(jDat.get("port", TCP_PORT))), timeout=5)
-            Drv.sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-    except Exception as e:
+        ip = getDeviceIp()
+        if ip == "":
+            raise ValueError("No device IP set; enter the CoolMaster IP address in the UI")
+        Drv.sock = socket.create_connection((ip, int(jDat.get("port", TCP_PORT))), timeout=5)
+        Drv.sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except (OSError, TypeError, ValueError) as e:
         dbg.err(f"Connect failed, retry in {RCN_SEC}s: {e}")
         clsConn()
         setSt("disconnected")
         return False
     Drv.buf = ""
-    Drv.cMode = mode
     Drv.conn = True
+    Drv.appliedScale = None
     Drv.nxtPol = 0.0  # poll right away
     setSt("connected")
     return True
@@ -481,13 +479,7 @@ def clsConn():  # Function to close the connection
             Drv.sock.close()
         except OSError:
             pass
-    if Drv.ser is not None:
-        try:
-            Drv.ser.close()
-        except Exception:
-            pass
     Drv.sock = None
-    Drv.ser = None
     Drv.conn = False
     Drv.buf = ""
 
@@ -497,21 +489,11 @@ def dsc():  # Function to disconnect and wait before the next connection attempt
     Drv.stp.wait(RCN_SEC)  # returns early if the driver is stopped
 
 def wrtRaw(data):  # Function to write bytes to the device
-    if Drv.cMode == "RS232":
-        Drv.ser.write(data)
-    else:
-        Drv.sock.settimeout(5)
-        Drv.sock.sendall(data)
+    Drv.sock.settimeout(5)
+    Drv.sock.sendall(data)
 
 def rdRaw(tmo):  # Function to read what arrives within tmo seconds. Returns (sts, text)
     try:
-        if Drv.cMode == "RS232":
-            Drv.ser.timeout = tmo
-            first = Drv.ser.read(1)  # wait for the FIRST byte...
-            if not first:
-                return 2, ""
-            rest = Drv.ser.read(Drv.ser.in_waiting)  # ...then take what has already arrived
-            return 0, (first + rest).decode("ascii", errors="replace")
         Drv.sock.settimeout(tmo)
         ch = Drv.sock.recv(4096)
     except socket.timeout:
@@ -524,9 +506,6 @@ def rdRaw(tmo):  # Function to read what arrives within tmo seconds. Returns (st
 
 def clrIn():  # Function to throw away old bytes (a late reply, the '>' prompt) before a new command
     Drv.buf = ""
-    if Drv.cMode == "RS232":
-        Drv.ser.reset_input_buffer()
-        return
     Drv.sock.settimeout(0.0)
     while True:
         try:
@@ -682,6 +661,17 @@ def sndRqst():  # Function to take the FIRST request from the list, send it and 
         dbg.err(f"'{cmd}' refused by the device: {rpl}")
     elif sts == 2:
         dbg.err(f"No response to '{cmd}' in {RSP_TMO}s")
+        with Drv.lck:
+            pending = list(Drv.rqstArr)
+            Drv.rqstArr.clear()
+            Drv.pollLeft = 0
+            Drv.nxtPol = 0.0
+        for waiting in pending:
+            waiting["sts"] = 3
+            waiting["rpl"] = []
+            waiting["evt"].set()
+        if pending:
+            dbg.log(f"Cleared {len(pending)} queued request(s) after response timeout")
         if RCN_ON_TMO:
             dsc()
     else:
@@ -774,8 +764,17 @@ def runLoop():  # The background thread: connect, add polling requests, send the
             if not opnConn():
                 Drv.stp.wait(RCN_SEC)  # wait 5 s, then try again
                 continue
-        if Drv.cMode != getMode():  # the UI switched between TCP and RS232
-            dsc()
+        scale = getScale()
+        if Drv.appliedScale != scale:
+            cmd = f"set deg {scale.lower()}"
+            sts, rpl = sndCmd(cmd)
+            if sts == 0:
+                Drv.appliedScale = scale
+                dbg.log(f"Device temperature scale set to {scale}")
+            else:
+                dbg.err(f"Unable to set device temperature scale with '{cmd}' (sts={sts}, reply={rpl})")
+                dsc()
+                continue
             continue
         addPoll()
         sndRqst()
@@ -1050,16 +1049,22 @@ def lckCt(tgt, ch):
 def init(cfg=None):  # Function to initialise the driver: load config.json and apply the UI settings
     ldJson()
     if cfg is not None:
-        cnfChn(cfg)
+        if not cnfChn(cfg):
+            return False
     else:
+        if getDeviceIp() == "":
+            dbg.err("Initialization failed: enter the CoolMaster IP address in the UI")
+            return False
         with Drv.lck:
             jDat["temp_scale"] = getScale()
             svJson()
     dbg.log("CoolAutomation driver initialised")
+    return True
 
 if __name__ == "__main__":
-    # 1. Settings from the UI (the device IP goes in config.json: "ip")
-    init({"communication_type": 1, "temperature_unit": 0, "polling_interval": 0})
+    # 1. Set ip to the CoolMaster address when running without a host UI.
+    if not init({"ip": "", "temperature_unit": 0}):
+        raise SystemExit("Enter the CoolMaster IP address in the UI configuration.")
     # 2. Start the background thread (connect + polling)
     startDrv()
     # 3. Later, from your UI:
